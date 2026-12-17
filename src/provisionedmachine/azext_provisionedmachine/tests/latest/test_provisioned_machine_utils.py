@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------------------------
 
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -167,6 +168,24 @@ class TestGetCurrentUserPrincipal(unittest.TestCase):
 class TestGenerateEphemeralKeypair(unittest.TestCase):
     """Tests for generate_ephemeral_keypair()."""
 
+    @mock.patch.object(pm, "_resolve_keygen", return_value="ssh-keygen")
+    @mock.patch("subprocess.check_call")
+    def test_timeout_removes_partially_generated_private_key(self, mock_check_call, _mock_resolve):
+        generated_paths = []
+
+        def partial_keygen(args, timeout):
+            path = args[args.index("-f") + 1]
+            with open(path, "w", encoding="utf-8") as key:
+                key.write("partial test key")
+            generated_paths.append(path)
+            self.addCleanup(shutil.rmtree, os.path.dirname(path), ignore_errors=True)
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        mock_check_call.side_effect = partial_keygen
+        with self.assertRaisesRegex(azclierror.CLIInternalError, "timed out"):
+            pm.generate_ephemeral_keypair()
+        self.assertFalse(os.path.exists(os.path.dirname(generated_paths[0])))
+
     @mock.patch('oschmod.set_mode')
     @mock.patch('os.path.isfile')
     @mock.patch('subprocess.check_call')
@@ -298,6 +317,7 @@ class TestCheckPimEligibility(unittest.TestCase):
     """Tests for check_pim_eligibility()."""
 
     _RESOURCE_ID = "/subscriptions/sub/resourceGroups/rg/providers/X/Y/Z"
+    _ROLE_ID = "/role/def/1"
 
     def _mock_response(self, status_code, json_data):
         resp = mock.Mock()
@@ -328,6 +348,7 @@ class TestCheckPimEligibility(unittest.TestCase):
         cmd, profile_mock = self._setup_cmd_with_profile(mock_oid)
         mock_profile_cls.return_value = profile_mock
 
+        start = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(minutes=1)
         mock_get.return_value = self._mock_response(200, {
             "value": [{"properties": {
                 "principalId": "oid-123",
@@ -335,16 +356,71 @@ class TestCheckPimEligibility(unittest.TestCase):
                 "status": "Provisioned",
                 "roleDefinitionId": "/role/def/1",
                 "scheduleInfo": {
-                    "startDateTime": "2099-01-01T00:00:00Z",
+                    "startDateTime": start.isoformat(),
                     "expiration": {"type": "AfterDuration", "duration": "PT4H"}
                 }
             }}]
         })
 
-        active, start_time, end_time = pm.check_pim_eligibility(cmd, self._RESOURCE_ID)
-        self.assertEqual(len(active), 1)
-        self.assertIn("T", start_time)
-        self.assertIn("T", end_time)
+        _, end_time = pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
+        self.assertEqual(end_time, (start + datetime.timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
+    @mock.patch('azext_provisionedmachine.provisioned_machine_utils._get_current_user_object_id')
+    @mock.patch('azure.cli.core._profile.Profile')
+    def test_pim_timestamp_formats(self, mock_profile_cls, mock_oid, mock_get):
+        """Timestamps without an offset, with 1-7 fractional digits, or with no start time are accepted."""
+        cmd, mock_profile_cls.return_value = self._setup_cmd_with_profile(mock_oid)
+        start = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(minutes=1)
+        base = start.strftime("%Y-%m-%dT%H:%M:%S")
+        cases = (
+            {"scheduleInfo": {"startDateTime": base + ".4179706+00:00"}},
+            {"scheduleInfo": {"startDateTime": base + ".4"}},
+            {"createdOn": base + ".41Z", "scheduleInfo": {}},
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                case["scheduleInfo"]["expiration"] = {"type": "AfterDuration", "duration": "PT1H"}
+                mock_get.return_value = self._mock_response(200, {"value": [{"properties": dict(
+                    case, principalId="oid-123", requestType="SelfActivate", status="Provisioned",
+                    roleDefinitionId=self._ROLE_ID)}]})
+                _, end_time = pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
+                self.assertEqual(end_time, (start + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
+    @mock.patch('azext_provisionedmachine.provisioned_machine_utils._get_current_user_object_id')
+    @mock.patch('azure.cli.core._profile.Profile')
+    def test_expiry_is_bound_to_the_selected_role(self, mock_profile_cls, mock_oid, mock_get):
+        cmd, mock_profile_cls.return_value = self._setup_cmd_with_profile(mock_oid)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        start = (now - datetime.timedelta(minutes=10)).isoformat()
+        selected_end = now + datetime.timedelta(minutes=30)
+
+        def activation(role_id, expiration):
+            return {"properties": {
+                "principalId": "oid-123", "requestType": "SelfActivate", "status": "Provisioned",
+                "roleDefinitionId": role_id,
+                "scheduleInfo": {"startDateTime": start, "expiration": expiration},
+            }}
+
+        other_role = activation("/role/def/2", {"type": "AfterDuration", "duration": "PT8H"})
+        selected = activation("/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/1",
+                              {"type": "AfterDateTime",
+                               "endDateTime": selected_end.strftime("%Y-%m-%dT%H:%M:%S.0000000Z")})
+        selected["properties"]["scope"] = "/subscriptions/sub/resourceGroups/rg"
+        mock_get.return_value = self._mock_response(200, {"value": [selected, other_role]})
+        _, end_time = pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
+        self.assertEqual(end_time, selected_end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+        for expiration in ({"type": "AfterDateTime", "endDateTime": start},
+                           {"type": "AfterDateTime", "endDateTime": "invalid"},
+                           {"type": "AfterDuration", "duration": "invalid-PT8H"},
+                           {"type": "NoExpiration"}):
+            with self.subTest(expiration=expiration):
+                selected = activation(self._ROLE_ID, expiration)
+                mock_get.return_value = self._mock_response(200, {"value": [selected, other_role]})
+                with self.assertRaises(azclierror.AuthenticationError):
+                    pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
 
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils._get_current_user_object_id')
@@ -361,10 +437,10 @@ class TestCheckPimEligibility(unittest.TestCase):
                     "requestType": "SelfActivate",
                     "status": "Provisioned",
                     "roleDefinitionId": "/role/def/1",
-                    "createdOn": "2099-01-01T00:00:00Z",
+                    "createdOn": "2020-01-01T00:00:00Z",
                     "scheduleInfo": {
-                        "startDateTime": "2099-01-01T00:00:00Z",
-                        "expiration": {"type": "AfterDuration", "duration": "PT4H"}
+                        "startDateTime": "2020-01-01T00:00:00Z",
+                        "expiration": {"type": "AfterDateTime", "endDateTime": "2099-01-01T00:00:00Z"}
                     }
                 }},
                 {"properties": {
@@ -372,14 +448,14 @@ class TestCheckPimEligibility(unittest.TestCase):
                     "requestType": "SelfDeactivate",
                     "status": "Revoked",
                     "roleDefinitionId": "/role/def/1",
-                    "createdOn": "2099-01-01T01:00:00Z"
+                    "createdOn": "2020-01-01T01:00:00Z"
                 }},
             ]
         })
 
         with self.assertRaises(azclierror.AuthenticationError) as ctx:
-            pm.check_pim_eligibility(cmd, self._RESOURCE_ID)
-        self.assertIn("expired or been deactivated", str(ctx.exception))
+            pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
+        self.assertIn("been deactivated", str(ctx.exception))
 
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils._get_current_user_object_id')
@@ -392,7 +468,7 @@ class TestCheckPimEligibility(unittest.TestCase):
         mock_get.return_value = self._mock_response(200, {"value": []})
 
         with self.assertRaises(azclierror.AuthenticationError) as ctx:
-            pm.check_pim_eligibility(cmd, self._RESOURCE_ID)
+            pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
         self.assertIn("No active PIM role assignment", str(ctx.exception))
 
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
@@ -406,7 +482,7 @@ class TestCheckPimEligibility(unittest.TestCase):
         mock_get.return_value = self._mock_response(404, {"error": "not found"})
 
         with self.assertRaises(azclierror.ResourceNotFoundError):
-            pm.check_pim_eligibility(cmd, self._RESOURCE_ID)
+            pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
 
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils._get_current_user_object_id')
@@ -430,8 +506,8 @@ class TestCheckPimEligibility(unittest.TestCase):
         })
 
         with self.assertRaises(azclierror.AuthenticationError) as ctx:
-            pm.check_pim_eligibility(cmd, self._RESOURCE_ID)
-        self.assertIn("expired or been deactivated", str(ctx.exception))
+            pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
+        self.assertIn("has expired", str(ctx.exception))
 
 
 class TestResolveUserRole(unittest.TestCase):
@@ -447,6 +523,7 @@ class TestResolveUserRole(unittest.TestCase):
         for role_name in roles:
             instances.append({
                 "properties": {
+                    "roleDefinitionId": f"/role/def/{role_name.split()[-1].lower()}",
                     "expandedProperties": {
                         "roleDefinition": {
                             "displayName": role_name,
@@ -484,7 +561,7 @@ class TestResolveUserRole(unittest.TestCase):
         mock_requests_get.return_value = mock_resp
 
         result = pm.resolve_user_role(cmd, "/subscriptions/sub/resourceGroups/rg/providers/X/Y/Z")
-        self.assertEqual(result, "Provisioned Machine Admin")
+        self.assertEqual(result, ("Provisioned Machine Admin", "/role/def/admin"))
 
     @mock.patch('time.sleep')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
@@ -508,7 +585,7 @@ class TestResolveUserRole(unittest.TestCase):
         mock_requests_get.return_value = mock_resp
 
         result = pm.resolve_user_role(cmd, "/subscriptions/sub/resourceGroups/rg/providers/X/Y/Z")
-        self.assertEqual(result, "Provisioned Machine Contributor")
+        self.assertEqual(result, ("Provisioned Machine Contributor", "/role/def/contributor"))
 
     @mock.patch('time.sleep')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
@@ -533,7 +610,7 @@ class TestResolveUserRole(unittest.TestCase):
         mock_requests_get.return_value = mock_resp
 
         result = pm.resolve_user_role(cmd, "/subscriptions/sub/resourceGroups/rg/providers/X/Y/Z")
-        self.assertEqual(result, "Provisioned Machine Reader")
+        self.assertEqual(result, ("Provisioned Machine Reader", "/role/def/reader"))
 
     @mock.patch('time.sleep')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
@@ -561,7 +638,7 @@ class TestResolveUserRole(unittest.TestCase):
         mock_requests_get.return_value = mock_resp
 
         result = pm.resolve_user_role(cmd, "/subscriptions/sub/resourceGroups/rg/providers/X/Y/Z")
-        self.assertEqual(result, "Provisioned Machine Admin")
+        self.assertEqual(result, ("Provisioned Machine Admin", "/role/def/admin"))
 
     @mock.patch('time.sleep')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
@@ -1206,7 +1283,7 @@ class TestSignCertificateMetadata(unittest.TestCase):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-_TEST_JWS = "eyJhbGciOiJFUzI1NiJ9.eyJ1c2VybmFtZSI6InVzZXIifQ.c2lnbmF0dXJl"
+_TEST_JWS = ".".join(("test", "payload", "signature"))
 
 
 def _rp_response(status=200, body=None):
@@ -1280,7 +1357,7 @@ class TestRequestHciRpAuthorization(unittest.TestCase):
 
         url = mock_post.call_args[0][0]
         self.assertTrue(url.endswith("/edgeMachines/em1/issueSshCertificateForAdmin"
-                                     "?api-version=2026-03-15-preview"))
+                                     "?api-version=2027-01-15-preview"))
         sent = mock_post.call_args[1]["json"]
         self.assertEqual(sent["username"], "user")
         self.assertEqual(sent["userPublicKey"], "ssh-rsa AAAAPUBLIC user@host")

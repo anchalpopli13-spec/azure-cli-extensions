@@ -92,6 +92,7 @@ class SshCertCreate(AAZCommand):
     def _execute_ssh_cert_create(self, vault_name, resource_id, cert_path=None, private_key_path=None):
         """Create a short-lived SSH certificate for authenticating to a provisioned machine."""
         import shutil
+        import oschmod
         from azext_provisionedmachine import provisioned_machine_utils as pm
 
         cmd = self  # utility functions access cmd.cli_ctx
@@ -102,20 +103,16 @@ class SshCertCreate(AAZCommand):
         pm.validate_resource_id(resource_id)
         pm.validate_vault_name(vault_name)
 
-        # Validate custom output paths if provided.
-        if private_key_path:
-            parent = os.path.dirname(os.path.abspath(private_key_path))
+        for path, option in ((private_key_path, "--private-key-path"), (cert_path, "--cert-path")):
+            if not path:
+                continue
+            if os.path.lexists(path) and not os.path.isfile(path):
+                raise azclierror.InvalidArgumentValueError(f"{option} must point to a file: '{path}'.")
+            parent = os.path.dirname(os.path.abspath(path))
             if not os.path.isdir(parent):
                 raise azclierror.InvalidArgumentValueError(
                     f"Directory '{parent}' does not exist. "
-                    f"Please create it or use a different --private-key-path."
-                )
-        if cert_path:
-            parent = os.path.dirname(os.path.abspath(cert_path))
-            if not os.path.isdir(parent):
-                raise azclierror.InvalidArgumentValueError(
-                    f"Directory '{parent}' does not exist. "
-                    f"Please create it or use a different --cert-path."
+                    f"Please create it or use a different {option}."
                 )
 
         tmp_private_key_path = None
@@ -125,14 +122,13 @@ class SshCertCreate(AAZCommand):
             username = pm.get_current_user_principal(cmd)
             logger.info("Derived username: %s", username)
 
-            # Verify the user has an active eligible role (JIT activated).
-            _pim_instances, start_time, end_time = pm.check_pim_eligibility(cmd, resource_id)
+            # Resolve role from assignment on the resource.
+            role, role_definition_id = pm.resolve_user_role(cmd, resource_id)
+            logger.info("Resolved role: %s", role)
+
+            start_time, end_time = pm.check_pim_eligibility(cmd, resource_id, role_definition_id)
             logger.info("Eligibility confirmed for resource: %s (valid %s to %s)",
                         resource_id, start_time, end_time)
-
-            # Resolve role from assignment on the resource.
-            role = pm.resolve_user_role(cmd, resource_id)
-            logger.info("Resolved role: %s", role)
 
             # Normalize role for SSH certificate principal (no spaces, lowercase).
             cert_role = pm.normalize_role_for_certificate(role)
@@ -175,17 +171,20 @@ class SshCertCreate(AAZCommand):
 
             if private_key_path:
                 shutil.copy2(tmp_private_key_path, private_key_path)
-                import oschmod  # pylint: disable=import-outside-toplevel
                 oschmod.set_mode(private_key_path, 0o600)
                 final_private_key = os.path.abspath(private_key_path)
 
             if cert_path:
                 shutil.copy2(tmp_cert_path, cert_path)
-                import oschmod  # pylint: disable=import-outside-toplevel
                 oschmod.set_mode(cert_path, 0o644)
                 final_cert = os.path.abspath(cert_path)
 
-            # Clean up temp files if user provided custom paths for both.
+            # The default key and certificate share a directory.
+            if private_key_path:
+                os.remove(tmp_private_key_path)
+                os.remove(public_key_path)
+            if cert_path:
+                os.remove(tmp_cert_path)
             if private_key_path and cert_path:
                 pm.cleanup_ephemeral_files(tmp_private_key_path, tmp_cert_path)
 
@@ -203,10 +202,11 @@ class SshCertCreate(AAZCommand):
                                f"-o CertificateFile={final_cert} "
                                f"{username}_jit@<device-hostname>"))
 
-            if not (private_key_path and cert_path):
-                logger.warning("The private key at %s is sensitive. "
-                               "Delete it once the certificate expires.",
-                               os.path.dirname(final_private_key))
+            if not private_key_path:
+                logger.warning("The temporary private key at %s is sensitive. "
+                               "Delete it once the certificate expires.", final_private_key)
+            if not cert_path:
+                logger.warning("Delete the temporary certificate at %s once it expires.", final_cert)
 
             telemetry.set_success()
             return result
