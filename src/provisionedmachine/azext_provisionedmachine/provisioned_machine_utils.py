@@ -66,7 +66,7 @@ _RSA_KEY_BITS = 4096
 _PRIVATE_KEY_FILE_PERMISSION = 0o600   # owner read/write only
 
 # HCI RP SSH authorization (JWS issuance) constants
-_RP_API_VERSION = "2026-03-15-preview"
+_RP_API_VERSION = "2027-01-15-preview"
 _RP_TIMEOUT_SECONDS = 60
 _RP_MAX_VALIDITY_HOURS = 8
 # Margin kept below the RP's "now + 8h" cap to tolerate client/server clock skew.
@@ -188,23 +188,8 @@ def extract_username_alias(upn):
     return upn
 
 
-def check_pim_eligibility(cmd, resource_id):
-    """Verify the current user has an **active** PIM role assignment on *resource_id*.
-
-    Queries the PIM Role Assignment Schedule Requests API to confirm that
-    the user has an active SelfActivate request.  This is the reliable source
-    for both built-in and custom role PIM activations.
-
-    A PIM activation is considered active when:
-    - requestType == "SelfActivate"
-    - status == "Provisioned"
-    - No subsequent "SelfDeactivate"/"Revoked" for the same role
-    - startDateTime + duration > now (not expired)
-
-    Raises ``AuthenticationError`` if no active PIM assignment is found.
-
-    Returns (active_requests, startTime, endTime).
-    """
+def check_pim_eligibility(cmd, resource_id, role_definition_id):
+    """Return the active PIM window for the selected role on *resource_id*."""
     from azure.cli.core._profile import Profile
 
     user_object_id = _get_current_user_object_id(cmd)
@@ -246,158 +231,80 @@ def check_pim_eligibility(cmd, resource_id):
             f"PIM eligibility check failed (HTTP {resp.status_code}): {resp.text}"
         )
 
-    data = resp.json()
-    all_requests = data.get("value", [])
-
-    # Filter to current user's requests only.
-    user_requests = [
-        r for r in all_requests
-        if r.get("properties", {}).get("principalId", "").lower() == user_object_id.lower()
+    role_guid = _role_definition_guid(role_definition_id)
+    request_properties = (request.get("properties", {}) for request in resp.json().get("value", []))
+    role_requests = [
+        props for props in request_properties
+        if props.get("principalId", "").lower() == user_object_id.lower()
+        and _role_definition_guid(props.get("roleDefinitionId")) == role_guid
     ]
-
-    # Find active SelfActivate requests (Provisioned) and deactivated ones (Revoked).
     activations = [
-        r for r in user_requests
-        if r.get("properties", {}).get("requestType", "").lower() == "selfactivate"
-        and r.get("properties", {}).get("status", "").lower() == "provisioned"
+        props for props in role_requests
+        if props.get("requestType", "").lower() == "selfactivate"
+        and props.get("status", "").lower() == "provisioned"
     ]
 
-    # Build a map of the latest deactivation time per roleDefinitionId.
-    deactivation_times = {}
-    for r in user_requests:
-        props = r.get("properties", {})
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    latest_revocation = _latest_pim_revocation(role_requests)
+    latest_end = max((_active_pim_expiry(props, now_utc, latest_revocation) for props in activations),
+                     default=now_utc)
+    if latest_end <= now_utc:
+        detail = ("The selected PIM activation has expired, been deactivated, or has no verifiable active window."
+                  if activations else "No active PIM role assignment found for the selected role.")
+        raise azclierror.AuthenticationError(
+            f"{detail} Activate your PIM-eligible role on '{resource_id}' and retry."
+        )
+
+    return now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), latest_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _role_definition_guid(role_definition_id):
+    # The same role can be returned with a subscription-scoped or tenant-scoped ID prefix.
+    return (role_definition_id or "").rstrip("/").rsplit("/", 1)[-1].lower()
+
+
+def _latest_pim_revocation(role_requests):
+    latest = None
+    for props in role_requests:
         if (props.get("requestType", "").lower() == "selfdeactivate"
                 and props.get("status", "").lower() == "revoked"):
-            role_def_id = props.get("roleDefinitionId", "").lower()
-            created = props.get("createdOn", "")
-            if created:
-                try:
-                    dt = datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))
-                    if role_def_id not in deactivation_times or dt > deactivation_times[role_def_id]:
-                        deactivation_times[role_def_id] = dt
-                except (ValueError, TypeError):
-                    pass
-
-    # Filter out activations that have been subsequently deactivated (by timestamp)
-    # or that have expired.
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    active = []
-    for r in activations:
-        props = r.get("properties", {})
-        role_def_id = props.get("roleDefinitionId", "").lower()
-
-        # Get activation creation time.
-        activation_created = props.get("createdOn", "")
-        activation_dt = None
-        if activation_created:
             try:
-                activation_dt = datetime.datetime.fromisoformat(activation_created.replace("Z", "+00:00"))
-            except (ValueError, TypeError):
-                pass
-
-        # Skip if deactivated AFTER this activation.
-        if role_def_id in deactivation_times and activation_dt:
-            if deactivation_times[role_def_id] > activation_dt:
-                continue
-
-        # Check if expired (startDateTime + duration).
-        sched = props.get("scheduleInfo", {})
-        start_str = sched.get("startDateTime")
-        duration = sched.get("expiration", {}).get("duration", "")
-        if start_str and duration:
-            try:
-                start_dt = datetime.datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-                hours = _parse_iso_duration_hours(duration)
-                if hours > 0:
-                    end_dt = start_dt + datetime.timedelta(hours=hours)
-                    if end_dt <= now_utc:
-                        continue  # Expired.
-            except (ValueError, TypeError):
-                pass  # If we can't parse, assume still active.
-
-        active.append(r)
-
-    if not active:
-        # No PIM activation found.
-        has_any_activation = len(activations) > 0
-        if has_any_activation:
-            raise azclierror.AuthenticationError(
-                f"Your PIM activation on resource '{resource_id}' has expired or been "
-                f"deactivated. Please re-activate your PIM-eligible role and retry:\n"
-                f"  1. Go to Azure Portal → Privileged Identity Management → My roles\n"
-                f"  2. Select Azure resources → find your eligible role\n"
-                f"  3. Click 'Activate' and provide a justification\n"
-                f"  4. Wait 1-2 minutes for propagation, then retry."
-            )
-        raise azclierror.AuthenticationError(
-            f"No active PIM role assignment found for the current user on resource "
-            f"'{resource_id}'. Please activate your PIM-eligible role first:\n"
-            f"  1. Go to Azure Portal → Privileged Identity Management → My roles\n"
-            f"  2. Select Azure resources → find your eligible role\n"
-            f"  3. Click 'Activate' and provide a justification\n"
-            f"  4. Wait 1-2 minutes for propagation, then retry."
-        )
-
-    # Determine the latest expiry from active requests.
-    latest_end = None
-    for r in active:
-        sched = r.get("properties", {}).get("scheduleInfo", {})
-        start_str = sched.get("startDateTime")
-        duration = sched.get("expiration", {}).get("duration", "")
-        if start_str and duration:
-            try:
-                start_dt = datetime.datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-                hours = _parse_iso_duration_hours(duration)
-                if hours > 0:
-                    end_dt = start_dt + datetime.timedelta(hours=hours)
-                    if latest_end is None or end_dt > latest_end:
-                        latest_end = end_dt
-            except (ValueError, TypeError):
-                logger.debug("Could not parse scheduleInfo for expiry.")
-
-    # If we couldn't determine expiry, default to 8 hours from now.
-    if latest_end is None:
-        latest_end = now_utc + datetime.timedelta(hours=8)
-        logger.info("Could not determine PIM expiry; defaulting to 8-hour window.")
-
-    if latest_end <= now_utc:
-        raise azclierror.AuthenticationError(
-            f"Your PIM activation has expired (ended {latest_end.isoformat()}). "
-            f"Please re-activate your PIM-eligible role and retry."
-        )
-
-    start_time = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_time = latest_end.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    remaining_hours = (latest_end - now_utc).total_seconds() / 3600.0
-    logger.info("Found %d active PIM activation(s) for user '%s' on '%s'. "
-                "Remaining: %.2f hours (until %s).",
-                len(active), user_object_id, resource_id,
-                remaining_hours, latest_end.isoformat())
-    return active, start_time, end_time
+                revoked = _parse_utc_datetime(props.get("createdOn"), require_timezone=True)
+            except (ValueError, OverflowError):
+                # Without a revocation timestamp, no activation can be proven newer.
+                return datetime.datetime.max.replace(tzinfo=datetime.timezone.utc)
+            latest = max(latest, revoked) if latest else revoked
+    return latest
 
 
-def _parse_iso_duration_hours(duration):
-    """Parse an ISO 8601 duration string (e.g. PT4H, PT1H30M) and return total hours."""
-    hours = 0.0
-    h_match = re.search(r"(\d+)H", duration)
-    m_match = re.search(r"(\d+)M", duration)
-    if h_match:
-        hours += int(h_match.group(1))
-    if m_match:
-        hours += int(m_match.group(1)) / 60.0
-    return hours
+def _active_pim_expiry(props, now, latest_revocation):
+    """Return the scheduled expiry, or *now* if the request cannot authorize SSH."""
+    try:
+        if latest_revocation:
+            created = _parse_utc_datetime(props.get("createdOn"), require_timezone=True)
+            if created <= latest_revocation:
+                return now
+        schedule = props.get("scheduleInfo") or {}
+        start = _parse_utc_datetime(schedule.get("startDateTime"), require_timezone=True)
+        if start > now:
+            return now
+        expiration = schedule.get("expiration") or {}
+        expiry_type = expiration.get("type")
+        if expiry_type == "AfterDateTime":
+            return _parse_utc_datetime(expiration.get("endDateTime"), require_timezone=True)
+        if expiry_type == "AfterDuration":
+            duration = re.fullmatch(r"P(?:(\d+)D)?(?:T(?=\d)(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?",
+                                    expiration.get("duration") or "")
+            if duration:
+                days, hours, minutes, seconds = (int(part or 0) for part in duration.groups())
+                return start + datetime.timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
+    except (ValueError, TypeError, OverflowError):
+        logger.debug("Could not parse the PIM activation window.")
+    return now
 
 
 def resolve_user_role(cmd, resource_id):
-    """Determine the highest-privilege role the signed-in user holds on *resource_id*.
-
-    Checks both permanent role assignments (via RBAC) and PIM-activated
-    time-bound role assignments (via roleAssignmentScheduleInstances).
-
-    Returns one of ``Provisioned Machine Reader``, ``Provisioned Machine Contributor``,
-    or ``Provisioned Machine Admin``.
-    """
+    """Return the name and role definition ID of the highest-privilege PIM role."""
     from azure.cli.core._profile import Profile
 
     user_object_id = _get_current_user_object_id(cmd)
@@ -407,6 +314,7 @@ def resolve_user_role(cmd, resource_id):
                      "Provisioned Machine Reader": 1}
 
     best_role = None
+    best_role_id = None
     best_priority = 0
 
     # --- Check PIM-activated roles (roleAssignmentScheduleInstances) ---
@@ -440,6 +348,9 @@ def resolve_user_role(cmd, resource_id):
                 pim_data = pim_resp.json()
                 for instance in pim_data.get("value", []):
                     props = instance.get("properties", {})
+                    role_id = props.get("roleDefinitionId")
+                    if not role_id:
+                        continue
                     role_display = (
                         props.get("expandedProperties", {})
                         .get("roleDefinition", {})
@@ -447,11 +358,12 @@ def resolve_user_role(cmd, resource_id):
                     )
                     role_name = role_display.strip().lower()
                     logger.debug("PIM active role: '%s'", role_name)
-                    for key, standard in PROVISIONED_MACHINE_ROLES.items():
+                    for standard in PROVISIONED_MACHINE_ROLES.values():
                         if standard.lower() == role_name:
                             priority = role_priority.get(standard, 0)
                             if priority > best_priority:
                                 best_role = standard
+                                best_role_id = role_id
                                 best_priority = priority
             else:
                 logger.debug("PIM schedule instances query returned HTTP %d", pim_resp.status_code)
@@ -478,7 +390,7 @@ def resolve_user_role(cmd, resource_id):
 
     logger.info("Resolved role '%s' for user '%s' on resource '%s'.",
                 best_role, user_object_id, resource_id)
-    return best_role
+    return best_role, best_role_id
 
 
 def generate_ephemeral_keypair(ssh_client_folder=None):
@@ -486,39 +398,42 @@ def generate_ephemeral_keypair(ssh_client_folder=None):
 
     Returns ``(private_key_path, public_key_path)``.
     """
+    keygen = _resolve_keygen(ssh_client_folder)
     keys_dir = tempfile.mkdtemp(prefix="azssh_pm_")
     private_key_path = os.path.join(keys_dir, "id_rsa.pem")
     public_key_path = private_key_path + ".pub"
-
-    keygen = _resolve_keygen(ssh_client_folder)
     cmd_args = [
         keygen, "-t", "rsa", "-b", str(_RSA_KEY_BITS),
         "-f", private_key_path, "-N", "", "-q",
     ]
 
+    generated = False
     try:
-        subprocess.check_call(cmd_args, timeout=30)
-    except FileNotFoundError as ex:
-        raise azclierror.CLIInternalError(
-            "ssh-keygen not found. Ensure OpenSSH is installed or provide "
-            "--ssh-client-folder."
-        ) from ex
-    except subprocess.TimeoutExpired as ex:
-        raise azclierror.CLIInternalError(
-            "ssh-keygen timed out while generating the key pair."
-        ) from ex
-    except subprocess.CalledProcessError as ex:
-        raise azclierror.CLIInternalError(
-            f"ssh-keygen exited with code {ex.returncode}."
-        ) from ex
-
-    if not os.path.isfile(private_key_path) or not os.path.isfile(public_key_path):
-        raise azclierror.CLIInternalError(
-            "ssh-keygen completed but key files were not created."
-        )
-
-    import oschmod  # pylint: disable=import-outside-toplevel
-    oschmod.set_mode(private_key_path, _PRIVATE_KEY_FILE_PERMISSION)
+        try:
+            subprocess.check_call(cmd_args, timeout=30)
+        except FileNotFoundError as ex:
+            raise azclierror.CLIInternalError(
+                "ssh-keygen not found. Ensure OpenSSH is installed or provide "
+                "--ssh-client-folder."
+            ) from ex
+        except subprocess.TimeoutExpired as ex:
+            raise azclierror.CLIInternalError(
+                "ssh-keygen timed out while generating the key pair."
+            ) from ex
+        except subprocess.CalledProcessError as ex:
+            raise azclierror.CLIInternalError(
+                f"ssh-keygen exited with code {ex.returncode}."
+            ) from ex
+        if not os.path.isfile(private_key_path) or not os.path.isfile(public_key_path):
+            raise azclierror.CLIInternalError(
+                "ssh-keygen completed but key files were not created."
+            )
+        import oschmod  # pylint: disable=import-outside-toplevel
+        oschmod.set_mode(private_key_path, _PRIVATE_KEY_FILE_PERMISSION)
+        generated = True
+    finally:
+        if not generated:
+            shutil.rmtree(keys_dir, ignore_errors=True)
 
     logger.info("Generated ephemeral key pair at %s", keys_dir)
     return private_key_path, public_key_path
@@ -532,7 +447,6 @@ def cleanup_ephemeral_files(*file_paths):
         try:
             parent = os.path.dirname(path)
             if os.path.isdir(parent) and parent.startswith(tempfile.gettempdir()):
-                import shutil
                 shutil.rmtree(parent, ignore_errors=True)
             elif os.path.isfile(path):
                 os.remove(path)
@@ -647,7 +561,7 @@ def compute_rp_validity_window(end_time, now=None):
     Returns ``(valid_from_iso, valid_to_iso, duration_in_hours)``.
     """
     now = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0)
-    pim_end = _parse_rp_datetime(end_time)
+    pim_end = _parse_utc_datetime(end_time)
     cap = now + datetime.timedelta(hours=_RP_MAX_VALIDITY_HOURS, seconds=-_RP_CLOCK_SKEW_SECONDS)
     valid_to = min(pim_end, cap)
     if valid_to <= now:
@@ -787,8 +701,8 @@ def _parse_rp_authorization(resp, expected_username, expected_role):
             f"'{expected_role}' was requested."
         )
     try:
-        valid_from = _parse_rp_datetime(data["validFrom"])
-        valid_to = _parse_rp_datetime(data["validTo"])
+        valid_from = _parse_utc_datetime(data["validFrom"])
+        valid_to = _parse_utc_datetime(data["validTo"])
     except (KeyError, TypeError, ValueError) as ex:
         raise azclierror.AzureResponseError(
             "HCI RP response has an invalid 'validFrom' or 'validTo' value."
@@ -807,13 +721,17 @@ def _parse_rp_authorization(resp, expected_username, expected_role):
     }
 
 
-def _parse_rp_datetime(value):
+def _parse_utc_datetime(value, require_timezone=False):
     """Parse an ISO-8601 timestamp (including .NET 7-digit fractions) as aware UTC."""
+    if not isinstance(value, str):
+        raise ValueError("Expected a timestamp string.")
     text = value.strip().replace("Z", "+00:00")
     # Python < 3.11 accepts at most 6 fractional digits.
     text = re.sub(r"(\.\d{6})\d+", r"\1", text)
     parsed = datetime.datetime.fromisoformat(text)
     if parsed.tzinfo is None:
+        if require_timezone:
+            raise ValueError("PIM timestamp must include a time zone.")
         parsed = parsed.replace(tzinfo=datetime.timezone.utc)
     return parsed.astimezone(datetime.timezone.utc)
 

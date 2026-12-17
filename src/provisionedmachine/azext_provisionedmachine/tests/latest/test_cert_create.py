@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 from azure.cli.core import azclierror
+from azext_provisionedmachine import provisioned_machine_utils as pm
 from azext_provisionedmachine.aaz.latest.provisionedmachine._ssh_cert_create import SshCertCreate
 
 
@@ -64,6 +65,14 @@ class TestSshCertCreateValidation(unittest.TestCase):
         with self.assertRaises(azclierror.InvalidArgumentValueError):
             _call_ssh_cert_create(cmd, "-bad-vault!", _VALID_RESOURCE_ID)
 
+    def test_directories_are_rejected_before_key_generation(self):
+        with tempfile.TemporaryDirectory() as output_dir, mock.patch.object(pm, "generate_ephemeral_keypair") as keygen:
+            for option in ("private_key_path", "cert_path"):
+                with self.subTest(option=option), self.assertRaisesRegex(
+                        azclierror.InvalidArgumentValueError, "must point to a file"):
+                    _call_ssh_cert_create(_make_cmd(), _VALID_VAULT, _VALID_RESOURCE_ID, **{option: output_dir})
+            keygen.assert_not_called()
+
 
 class TestSshCertCreateHappyPath(unittest.TestCase):
     """Full happy-path tests with all external calls mocked."""
@@ -77,16 +86,14 @@ class TestSshCertCreateHappyPath(unittest.TestCase):
         with open(self.pub_path, "w", encoding="utf-8") as f:
             f.write("ssh-rsa AAAAFAKEPUBLICKEY user@host")
 
-        self.cert_dir = tempfile.mkdtemp(prefix="azssh_cert_test_")
-        self.cert_path = os.path.join(self.cert_dir, "ssh-cert.pub")
+        self.cert_path = os.path.join(self.keys_dir, "ssh-cert.pub")
         with open(self.cert_path, "w", encoding="utf-8") as f:
             f.write("ssh-rsa AAAAFAKEPUBLICKEY signed-blob")
 
     def tearDown(self):
         import shutil
-        for d in [getattr(self, 'keys_dir', None), getattr(self, 'cert_dir', None)]:
-            if d and os.path.exists(d):
-                shutil.rmtree(d, ignore_errors=True)
+        if hasattr(self, "keys_dir"):
+            shutil.rmtree(self.keys_dir, ignore_errors=True)
 
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.extract_device_id')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.sign_certificate_metadata')
@@ -104,9 +111,8 @@ class TestSshCertCreateHappyPath(unittest.TestCase):
 
         mock_device_id.return_value = "myDevice"
         mock_user.return_value = "user"
-        mock_pim.return_value = ([{"properties": {"assignmentType": "Activated"}}],
-                                 "2026-05-26T10:00:00Z", "2026-05-26T14:00:00Z")
-        mock_role.return_value = "Provisioned Machine Contributor"
+        mock_pim.return_value = ("2026-05-26T10:00:00Z", "2026-05-26T14:00:00Z")
+        mock_role.return_value = ("Provisioned Machine Contributor", "/role/def/contributor")
         mock_keygen.return_value = (self.priv_path, self.pub_path)
         mock_rp.return_value = {
             "username": "user", "role": "provisionedmachinecontributor",
@@ -115,11 +121,16 @@ class TestSshCertCreateHappyPath(unittest.TestCase):
         }
         mock_sign.return_value = {"certificatePath": self.cert_path}
 
-        result = _call_ssh_cert_create(cmd, _VALID_VAULT, _VALID_RESOURCE_ID)
+        with tempfile.TemporaryDirectory() as output_dir, mock.patch("oschmod.set_mode"):
+            custom_key = os.path.join(output_dir, "device_key")
+            result = _call_ssh_cert_create(cmd, _VALID_VAULT, _VALID_RESOURCE_ID, private_key_path=custom_key)
+            self.assertEqual(result, {"privateKeyPath": custom_key, "certificatePath": self.cert_path})
+            self.assertTrue(os.path.isfile(custom_key))
+            self.assertFalse(os.path.exists(self.priv_path))
+            self.assertFalse(os.path.exists(self.pub_path))
+            self.assertTrue(os.path.isfile(self.cert_path))
 
-        self.assertIn("privateKeyPath", result)
-        self.assertIn("certificatePath", result)
-
+        mock_pim.assert_called_once_with(cmd, _VALID_RESOURCE_ID, "/role/def/contributor")
         mock_rp.assert_called_once_with(cmd, _VALID_RESOURCE_ID, "provisionedmachinecontributor",
                                         "user", self.pub_path, "2026-05-26T14:00:00Z")
         metadata = mock_sign.call_args[0][2]
@@ -157,9 +168,8 @@ class TestSshCertCreateCleanupOnFailure(unittest.TestCase):
                 f.write("key-content")
 
         mock_user.return_value = "user"
-        mock_pim.return_value = ([{"properties": {"assignmentType": "Activated"}}],
-                                 "2026-05-26T10:00:00Z", "2026-05-26T14:00:00Z")
-        mock_role.return_value = "Provisioned Machine Admin"
+        mock_pim.return_value = ("2026-05-26T10:00:00Z", "2026-05-26T14:00:00Z")
+        mock_role.return_value = ("Provisioned Machine Admin", "/role/def/admin")
         mock_keygen.return_value = (priv, pub)
         mock_rp.return_value = {
             "username": "user", "role": "provisionedmachineadmin",
@@ -191,8 +201,8 @@ class TestSshCertCreateCleanupOnFailure(unittest.TestCase):
                                                     mock_cleanup, mock_device_id):
         cmd = _make_cmd()
         mock_user.return_value = "user"
-        mock_pim.return_value = ([{}], "2026-05-26T10:00:00Z", "2026-05-26T14:00:00Z")
-        mock_role.return_value = "Provisioned Machine Admin"
+        mock_pim.return_value = ("2026-05-26T10:00:00Z", "2026-05-26T14:00:00Z")
+        mock_role.return_value = ("Provisioned Machine Admin", "/role/def/admin")
         mock_keygen.return_value = ("priv", "priv.pub")
         mock_rp.side_effect = azclierror.AzureResponseError("disabled (HTTP 501)")
 
