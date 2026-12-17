@@ -269,7 +269,7 @@ def _latest_pim_revocation(role_requests):
         if (props.get("requestType", "").lower() == "selfdeactivate"
                 and props.get("status", "").lower() == "revoked"):
             try:
-                revoked = _parse_utc_datetime(props.get("createdOn"), require_timezone=True)
+                revoked = _parse_utc_datetime(props.get("createdOn"))
             except (ValueError, OverflowError):
                 # Without a revocation timestamp, no activation can be proven newer.
                 return datetime.datetime.max.replace(tzinfo=datetime.timezone.utc)
@@ -281,17 +281,18 @@ def _active_pim_expiry(props, now, latest_revocation):
     """Return the scheduled expiry, or *now* if the request cannot authorize SSH."""
     try:
         if latest_revocation:
-            created = _parse_utc_datetime(props.get("createdOn"), require_timezone=True)
+            created = _parse_utc_datetime(props.get("createdOn"))
             if created <= latest_revocation:
                 return now
         schedule = props.get("scheduleInfo") or {}
-        start = _parse_utc_datetime(schedule.get("startDateTime"), require_timezone=True)
+        # PIM starts an activation immediately when no start time is requested.
+        start = _parse_utc_datetime(schedule.get("startDateTime") or props.get("createdOn"))
         if start > now:
             return now
         expiration = schedule.get("expiration") or {}
         expiry_type = expiration.get("type")
         if expiry_type == "AfterDateTime":
-            return _parse_utc_datetime(expiration.get("endDateTime"), require_timezone=True)
+            return _parse_utc_datetime(expiration.get("endDateTime"))
         if expiry_type == "AfterDuration":
             duration = re.fullmatch(r"P(?:(\d+)D)?(?:T(?=\d)(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?",
                                     expiration.get("duration") or "")
@@ -721,17 +722,15 @@ def _parse_rp_authorization(resp, expected_username, expected_role):
     }
 
 
-def _parse_utc_datetime(value, require_timezone=False):
-    """Parse an ISO-8601 timestamp (including .NET 7-digit fractions) as aware UTC."""
+def _parse_utc_datetime(value):
+    """Parse an ISO-8601 timestamp as aware UTC; timestamps without an offset are treated as UTC."""
     if not isinstance(value, str):
         raise ValueError("Expected a timestamp string.")
     text = value.strip().replace("Z", "+00:00")
-    # Python < 3.11 accepts at most 6 fractional digits.
-    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    # Python < 3.11 accepts only 3 or 6 fractional digits; ARM returns 1-7.
+    text = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)
     parsed = datetime.datetime.fromisoformat(text)
     if parsed.tzinfo is None:
-        if require_timezone:
-            raise ValueError("PIM timestamp must include a time zone.")
         parsed = parsed.replace(tzinfo=datetime.timezone.utc)
     return parsed.astimezone(datetime.timezone.utc)
 

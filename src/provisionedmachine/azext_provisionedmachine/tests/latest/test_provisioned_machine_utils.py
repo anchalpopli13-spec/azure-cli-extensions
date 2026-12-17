@@ -368,6 +368,28 @@ class TestCheckPimEligibility(unittest.TestCase):
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
     @mock.patch('azext_provisionedmachine.provisioned_machine_utils._get_current_user_object_id')
     @mock.patch('azure.cli.core._profile.Profile')
+    def test_pim_timestamp_formats(self, mock_profile_cls, mock_oid, mock_get):
+        """Timestamps without an offset, with 1-7 fractional digits, or with no start time are accepted."""
+        cmd, mock_profile_cls.return_value = self._setup_cmd_with_profile(mock_oid)
+        start = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(minutes=1)
+        base = start.strftime("%Y-%m-%dT%H:%M:%S")
+        cases = (
+            {"scheduleInfo": {"startDateTime": base + ".4179706+00:00"}},
+            {"scheduleInfo": {"startDateTime": base + ".4"}},
+            {"createdOn": base + ".41Z", "scheduleInfo": {}},
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                case["scheduleInfo"]["expiration"] = {"type": "AfterDuration", "duration": "PT1H"}
+                mock_get.return_value = self._mock_response(200, {"value": [{"properties": dict(
+                    case, principalId="oid-123", requestType="SelfActivate", status="Provisioned",
+                    roleDefinitionId=self._ROLE_ID)}]})
+                _, end_time = pm.check_pim_eligibility(cmd, self._RESOURCE_ID, self._ROLE_ID)
+                self.assertEqual(end_time, (start + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    @mock.patch('azext_provisionedmachine.provisioned_machine_utils.requests.get')
+    @mock.patch('azext_provisionedmachine.provisioned_machine_utils._get_current_user_object_id')
+    @mock.patch('azure.cli.core._profile.Profile')
     def test_expiry_is_bound_to_the_selected_role(self, mock_profile_cls, mock_oid, mock_get):
         cmd, mock_profile_cls.return_value = self._setup_cmd_with_profile(mock_oid)
         now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
